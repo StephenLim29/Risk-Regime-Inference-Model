@@ -2,7 +2,7 @@ import duckdb
 from pathlib import Path
 import numpy as np
 
-DATA_DIR = Path("__file__").resolve().parent.parent / "data"
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DB_PATH = DATA_DIR / "regime.duckdb"
 TICKERS = ["GLD", "HYG", "SPY", "TLT", "USO"]
 RV_WINDOW = 30
@@ -76,11 +76,11 @@ def check_against_pandas(con, path):
 
 def create_model_input_view(con):
     in_list = ", ".join(f"'{t}'" for t in TICKERS)
-    con.execute("""
+    con.execute(f"""
         CREATE OR REPLACE VIEW model_input AS
         PIVOT (SELECT date, ticker, log_ret, rv{RV_WINDOW} FROM features_sql)
         ON ticker IN ({in_list})
-        USING first(log_ret) AS ret, first(rv_{RV_WINDOW}) AS rv
+        USING first(log_ret) AS ret, first(rv{RV_WINDOW}) AS rv
         GROUP BY date
     """)
 
