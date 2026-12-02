@@ -1,0 +1,9 @@
+variant,observations (z-scored on train),A estimate,Sigma_k
+P3-D21,raw 10-dim features,"MAP, kappa=200, d_target=21",emission return block
+P3-D63,raw 10-dim features,"MAP, kappa=200, d_target=63",emission return block
+P3-D126,raw 10-dim features,"MAP, kappa=200, d_target=126",emission return block
+FZ-D21,4-D frozen embedding,"MAP, kappa=200, d_target=21",posterior-weighted returns
+FZ-D63,4-D frozen embedding,"MAP, kappa=200, d_target=63",posterior-weighted returns
+FZ-D126,4-D frozen embedding,"MAP, kappa=200, d_target=126",posterior-weighted returns
+HY,"[4-D frozen embedding, 5 log returns]",ML,emission return block
+HY-D63,"[4-D frozen embedding, 5 log returns]","MAP, kappa=200, d_target=63",emission return block

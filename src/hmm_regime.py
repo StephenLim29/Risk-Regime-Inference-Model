@@ -87,6 +87,20 @@ def forward_filter(log_b, startprob, transmat):
     return gamma
 
 
+def posterior_covariances(R, gamma, ridge=1e-10):
+    """(K, n, n) covariance of rows of R (T, n) under each state's weights gamma[:, k].
+
+    A tiny ridge keeps a state with almost no posterior mass positive definite.
+    """
+    w = gamma / gamma.sum(axis=0, keepdims=True)           # (T, K), columns sum to 1
+    mu = w.T @ R                                            # (K, n)
+    covs = []
+    for k in range(gamma.shape[1]):
+        D = R - mu[k]
+        covs.append((w[:, k, None] * D).T @ D + ridge * np.eye(R.shape[1]))
+    return np.stack(covs)
+
+
 class RegimeHMM:
     """Gaussian HMM on standardized features, with states sorted calm -> stress."""
 
@@ -99,7 +113,21 @@ class RegimeHMM:
         self.min_covar = min_covar
         self.seed = seed
 
-    def fit(self, features: pd.DataFrame):
+    def fit(self, features: pd.DataFrame, returns: pd.DataFrame | None = None):
+        """Fit on `features`. Where the regime return covariances come from:
+
+        returns=None (Phase 3): features contain the returns ("*_ret" columns),
+            and Sigma_k is the un-standardized return block of the emission
+            covariance.
+        returns given (Phase 4): features carry no returns (e.g. TS-TCC
+            embeddings), so Sigma_k is the posterior-weighted covariance of the
+            training-window log returns,
+                Sigma_k = sum_t g_tk (r_t - m_k)(r_t - m_k)' / sum_t g_tk,
+            with g_tk the smoothed posteriors on the training window. That is
+            exactly the M-step formula EM uses for the Phase 3 emission block,
+            so the two models produce the same kind of Sigma_k. Smoothing is fine
+            here: parameters use only training data, all in the past of the test year.
+        """
         self.columns = list(features.columns)
         self.ret_cols = [c for c in self.columns if c.endswith("_ret")]
         self.ret_idx = [self.columns.index(c) for c in self.ret_cols]
@@ -111,11 +139,9 @@ class RegimeHMM:
 
         best, best_ll = None, -np.inf
         for r in range(self.n_restarts):
-            m = GaussianHMM(n_components=self.n_states, covariance_type="full",
-                            n_iter=self.n_iter, tol=self.tol, min_covar=self.min_covar,
-                            random_state=self.seed + r)
+            m = self._new_hmm(self.seed + r)
             m.fit(Z)
-            ll = m.score(Z)
+            ll = self._restart_score(m, Z)
             if np.isfinite(ll) and ll > best_ll:
                 best, best_ll = m, ll
         if best is None:
@@ -123,15 +149,33 @@ class RegimeHMM:
         self.loglik_ = best_ll
         self.converged_ = best.monitor_.converged
 
-        # Canonical labels: sort states by average return variance (calm -> stress).
         covars = np.asarray(best.covars_)
-        ret_var = covars[:, self.ret_idx, self.ret_idx].mean(axis=1)
+        if returns is None:
+            ret_cov = None
+            ret_var = covars[:, self.ret_idx, self.ret_idx].mean(axis=1)
+        else:
+            R = np.log1p(returns.loc[features.index]).to_numpy()
+            ret_cov = posterior_covariances(R, best.predict_proba(Z)) * TRADING_DAYS
+            ret_var = np.trace(ret_cov, axis1=1, axis2=2) / R.shape[1]
+
+        # Canonical labels: sort states by average return variance (calm -> stress).
         order = np.argsort(ret_var)
         self.startprob_ = best.startprob_[order]
         self.transmat_ = best.transmat_[np.ix_(order, order)]
         self.means_ = best.means_[order]
         self.covars_ = covars[order]
+        self.ret_cov_ = None if ret_cov is None else ret_cov[order]
         return self
+
+    def _new_hmm(self, seed):
+        """One EM restart's model. Subclasses swap in a different estimator here."""
+        return GaussianHMM(n_components=self.n_states, covariance_type="full",
+                           n_iter=self.n_iter, tol=self.tol, min_covar=self.min_covar,
+                           random_state=seed)
+
+    def _restart_score(self, m, Z):
+        """Objective used to pick the best restart (log-likelihood for ML EM)."""
+        return m.score(Z)
 
     def _standardize(self, features):
         return (features[self.columns].to_numpy() - self.mean_) / self.std_
@@ -153,8 +197,11 @@ class RegimeHMM:
         Un-standardizes the return block of each emission covariance:
         Sigma_k = D C_k D * 252, with D = diag(training std of each return).
         Log returns stand in for simple returns (they agree to second order at
-        daily frequency).
+        daily frequency). If fit() was given returns, these are the
+        posterior-weighted covariances computed there instead.
         """
+        if self.ret_cov_ is not None:
+            return self.ret_cov_
         d = self.std_[self.ret_idx]
         D = np.outer(d, d)
         return np.stack([self.covars_[k][np.ix_(self.ret_idx, self.ret_idx)] * D * TRADING_DAYS
@@ -163,3 +210,87 @@ class RegimeHMM:
     def regime_vols(self) -> np.ndarray:
         """(K, n_assets) annualized vol of each asset in each regime (for reporting)."""
         return np.sqrt(np.diagonal(self.return_covariances(), axis1=1, axis2=2))
+
+
+# --------------------------------------------------------------------------
+# Dirichlet (MAP) prior on the transition matrix (diagnostics Part B1)
+# --------------------------------------------------------------------------
+
+def dirichlet_transmat_alpha(n_states, kappa, d_target):
+    """Dirichlet concentration for each row of A, centred on a target regime duration.
+
+        a_star   = 1 - 1/d_target                     (A_ii with expected duration d_target)
+        alpha_ii = kappa * a_star + 1
+        alpha_ij = kappa * (1 - a_star) / (K - 1) + 1   for j != i
+
+    kappa is the prior's weight in pseudo-transitions per row; kappa = 0 gives
+    alpha = 1 everywhere (a flat prior), so MAP = ML.
+    """
+    a_star = 1 - 1 / d_target
+    alpha = np.full((n_states, n_states), kappa * (1 - a_star) / (n_states - 1) + 1)
+    np.fill_diagonal(alpha, kappa * a_star + 1)
+    return alpha
+
+
+def map_transmat(trans_counts, alpha):
+    """MAP M-step for A under a Dirichlet(alpha_i.) prior on each row:
+
+        A_ij ∝ xi_ij + alpha_ij - 1,   xi_ij = expected number of i -> j transitions.
+
+    With alpha = 1 this is the ML update A_ij = xi_ij / sum_j xi_ij. The clip at
+    0 only matters for alpha < 1 (never the case for dirichlet_transmat_alpha).
+    """
+    A = np.maximum(trans_counts + alpha - 1, 0)
+    return A / A.sum(axis=1, keepdims=True)
+
+
+class MAPGaussianHMM(GaussianHMM):
+    """GaussianHMM whose M-step for A is the Dirichlet-MAP update.
+
+    Set `transmat_alpha` (K x K) after construction (hmmlearn estimators must
+    declare every __init__ argument explicitly, so it isn't a constructor arg).
+    Everything else (start probs, means, covariances) uses hmmlearn's ML M-step.
+    The convergence monitor tracks log-likelihood + log-prior, the objective
+    MAP-EM increases monotonically.
+    """
+    transmat_alpha = None
+
+    def log_prior(self):
+        """Log Dirichlet density of A, up to a constant: sum (alpha - 1) log A."""
+        w = self.transmat_alpha - 1
+        with np.errstate(divide="ignore"):
+            logA = np.log(self.transmat_)
+        return float(np.where(w == 0, 0.0, w * logA).sum())
+
+    def _do_mstep(self, stats):
+        super()._do_mstep(stats)
+        if "t" in self.params:
+            self.transmat_ = map_transmat(stats["trans"], self.transmat_alpha)
+
+    def _compute_lower_bound(self, curr_logprob):
+        return curr_logprob + self.log_prior()
+
+
+class PriorRegimeHMM(RegimeHMM):
+    """RegimeHMM fit by MAP-EM with a Dirichlet prior on each row of A.
+
+    Restarts are ranked by log-likelihood + log-prior (the MAP objective);
+    loglik_ then holds that log-posterior. The prior is the same for every
+    state, so the calm -> stress relabelling after fitting leaves it unchanged.
+    """
+
+    def __init__(self, n_states=2, kappa=200.0, d_target=63, **kw):
+        super().__init__(n_states, **kw)
+        self.kappa = kappa
+        self.d_target = d_target
+        self.alpha = dirichlet_transmat_alpha(n_states, kappa, d_target)
+
+    def _new_hmm(self, seed):
+        m = MAPGaussianHMM(n_components=self.n_states, covariance_type="full",
+                           n_iter=self.n_iter, tol=self.tol, min_covar=self.min_covar,
+                           random_state=seed)
+        m.transmat_alpha = self.alpha
+        return m
+
+    def _restart_score(self, m, Z):
+        return m.score(Z) + m.log_prior()

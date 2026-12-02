@@ -1,0 +1,4 @@
+model,strategy,rebalances,max_abs_weight_diff,oos_days,max_abs_gamma_diff
+P3,hmm_erc_k2,190,1.27666766047696e-11,3976,2.1016277607088796e-10
+TC,tstcc_erc_k2,190,4.239941731043473e-13,3976,1.1008083333763352e-11
+TC-FZ,tstcc_erc_k2_frozen,190,1.0194067812108187e-12,3976,1.7406520669283054e-11

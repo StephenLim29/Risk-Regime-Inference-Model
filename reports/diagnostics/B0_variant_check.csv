@@ -1,0 +1,3 @@
+rebuild,reference,max_abs_weight_diff
+CHK-P3,hmm_erc_k2,4.013678278624866e-12
+CHK-FZ,tstcc_erc_k2_frozen,9.014455848443959e-13

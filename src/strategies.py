@@ -93,9 +93,74 @@ class HMMRegimeERC(CovarianceERC):
     def regime_proba(self, history):
         return self.model.filtered_proba(make_features(history))
 
+    def fold_proba(self, train_end, history):
+        """Filtered probabilities over `history` from the model fit through train_end."""
+        return self.models[train_end].filtered_proba(make_features(history))
+
     def covariance(self, history):
         gamma_t = self.regime_proba(history).iloc[-1].to_numpy()
         return np.einsum("k,kij->ij", gamma_t, self.model.return_covariances())
+
+
+class TSTCCRegimeERC(HMMRegimeERC):
+    """Phase 4: same HMM -> filtered gamma -> Sigma_hat -> ERC chain as Phase 3, but the
+    HMM sees the 4-D TS-TCC embedding of the trailing 30-day window instead of the
+    raw 10-dim features.
+
+    Lookahead: the encoder is self-supervised but still learns from data, so
+    fitting it on the full sample would leak the test years into the
+    representation. It only ever sees `train_returns`:
+        retrain="each_fold"           new encoder per fold on that fold's train window
+        retrain="freeze_after_first"  encoder trained on fold 1's window, then frozen;
+                                      only the HMM is refit each fold
+    Encoders are cached by (last training date, seed, config) in `encoder_cache`,
+    which strategies can share, so K=2/K=3/frozen variants train each one once.
+    The cache key includes the training end date, so a fold can never pick up
+    an encoder trained on a longer window.
+    """
+
+    def __init__(self, n_states=2, retrain="each_fold", cfg=None, n_restarts=5, seed=0,
+                 encoder_cache=None, name=None):
+        from tstcc import TSTCCConfig
+        if retrain not in ("each_fold", "freeze_after_first"):
+            raise ValueError(f"unknown retrain mode {retrain!r}")
+        suffix = "" if retrain == "each_fold" else "_frozen"
+        super().__init__(n_states, n_restarts, seed, name or f"tstcc_erc_k{n_states}{suffix}")
+        self.retrain = retrain
+        self.cfg = cfg or TSTCCConfig()
+        self.encoder_cache = {} if encoder_cache is None else encoder_cache
+        self.encoder = None
+        self.encoders = {}
+
+    def _train_encoder(self, train_returns):
+        from tstcc import TSTCCEncoder
+        key = (train_returns.index[-1], len(train_returns), self.seed, self.cfg)
+        if key not in self.encoder_cache:
+            self.encoder_cache[key] = TSTCCEncoder(self.cfg, self.seed).fit(train_returns)
+        return self.encoder_cache[key]
+
+    def fit(self, train_returns):
+        if self.retrain == "each_fold" or self.encoder is None:
+            self.encoder = self._train_encoder(train_returns)
+        emb = self.encoder.transform(train_returns)
+        self.model = RegimeHMM(self.n_states, n_restarts=self.n_restarts,
+                               seed=self.seed).fit(emb, returns=train_returns)
+        train_end = train_returns.index[-1]
+        self.models[train_end] = self.model
+        self.encoders[train_end] = self.encoder
+
+    def regime_proba(self, history):
+        return self.model.filtered_proba(self.encoder.transform(history))
+
+    def fold_proba(self, train_end, history):
+        return self.models[train_end].filtered_proba(self.encoders[train_end].transform(history))
+
+
+def tstcc_strategies(cfg=None):
+    cache = {}
+    return [TSTCCRegimeERC(2, cfg=cfg, encoder_cache=cache),
+            TSTCCRegimeERC(3, cfg=cfg, encoder_cache=cache),
+            TSTCCRegimeERC(2, retrain="freeze_after_first", cfg=cfg, encoder_cache=cache)]
 
 
 def hmm_strategies():
